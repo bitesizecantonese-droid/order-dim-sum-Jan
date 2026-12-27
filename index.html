@@ -118,6 +118,9 @@ h3.sub{font-size:18px;margin:22px 0 8px}
 .ab{border:1.5px solid var(--forest-m);background:var(--cream);color:var(--forest);border-radius:999px;padding:4px 11px;font-size:12px;font-weight:500;display:inline-flex;align-items:center;gap:5px;min-height:32px}
 .ab:hover{background:var(--forest-l)}
 .ab.celia{border-color:var(--forest);font-weight:600}
+@keyframes clipload{50%{opacity:.45}}
+.loading{animation:clipload .7s infinite}
+.jrow.playing,.trow.playing{background:var(--yellow)}
 .ab.playing{background:var(--forest);color:var(--cream);border-color:var(--forest)}
 .ab.rec.on{background:var(--red);border-color:var(--red);color:var(--cream);animation:pulse 1s infinite}
 .ab[disabled]{opacity:.35;cursor:default}
@@ -796,12 +799,58 @@ function stopAll(){
   try { audioEl.pause(); } catch(e) {}
   if (current && current.done) current.done();
   current = null;
-  $$('.ab.playing').forEach(b => b.classList.remove('playing'));
+  $$('.playing').forEach(b => b.classList.remove('playing')); $$('.loading').forEach(b => b.classList.remove('loading'));
   $$('.msg.speaking').forEach(m => m.classList.remove('speaking'));
 }
-function playUrl(url){
+/* recordings are downloaded before they are needed, kept on the device, and fetched again another way if the connection stalls */
+const CLIPS = new Map(), CLIP_STORE = 'dim-sum-audio-v1', SILENCE = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=';
+const BACKUP = /\.github\.io$/.test(location.hostname) ? 'https://cdn.jsdelivr.net/gh/' + location.hostname.split('.')[0] + '/' + location.pathname.split('/')[1] + '@main/' : '';
+async function fetchClip(url){
+  let store = null;
+  try { store = await caches.open(CLIP_STORE); const hit = await store.match(url); if (hit && Date.now() - (+hit.headers.get('X-Saved') || 0) < 3*864e5) return await hit.arrayBuffer(); } catch(e) {}
+  const stops = [];
+  const get = (u, wait, opt) => new Promise((ok, no) => {
+    const c = new AbortController(); let t2 = 0;
+    const t1 = setTimeout(() => { t2 = setTimeout(() => c.abort(), 15000); fetch(u, Object.assign({signal:c.signal}, opt)).then(r => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); }).then(b => { clearTimeout(t2); if (b.byteLength < 500) throw new Error('empty'); ok(b); }).catch(e => { clearTimeout(t2); no(e); }); }, wait);
+    stops.push(() => { clearTimeout(t1); clearTimeout(t2); c.abort(); });
+  });
+  const tries = [get(url, 0)];
+  if (BACKUP) tries.push(get(BACKUP + url, 1200));
+  tries.push(get(url + '?again=1', 3000, {cache:'reload'}), get(url + '?again=2', 8000, {cache:'reload'}));
+  const buf = await new Promise((ok, no) => { let bad = 0; tries.forEach(t => t.then(ok, () => { if (++bad === tries.length) no(new Error('not loaded')); })); });
+  stops.forEach(f => f());
+  if (store) { try { await store.put(url, new Response(buf.slice(0), {headers:{'Content-Type':'audio/mp4', 'X-Saved':String(Date.now())}})); } catch(e) {} }
+  return buf;
+}
+function loadClip(url){
+  let c = CLIPS.get(url); if (c) return c.p;
+  c = {src:null}; CLIPS.set(url, c);
+  c.p = fetchClip(url).then(b => { c.src = URL.createObjectURL(new Blob([b], {type:'audio/mp4'})); return c.src; });
+  c.p.catch(() => CLIPS.delete(url));
+  return c.p;
+}
+let preQ = [], preOn = 0;
+function preNext(){ while (preOn < 3 && preQ.length){ const u = preQ.shift(); if (CLIPS.has(u)) continue; preOn++; loadClip(u).catch(() => {}).then(() => { preOn--; preNext(); }); } }
+function clipsOf(b){ return b.dataset.urls ? b.dataset.urls.split('|') : b.dataset.tts ? recUrls(b.dataset.tts) : b.dataset.act === 'tone' ? recUrls(TONES[b.dataset.n - 1].say) : []; }
+const preEye = 'IntersectionObserver' in window && !(navigator.connection && navigator.connection.saveData) ? new IntersectionObserver(es => { es.forEach(e => { if (e.isIntersecting){ preEye.unobserve(e.target); preQ.push(...clipsOf(e.target)); } }); preNext(); }, {rootMargin:'500px 0px'}) : null;
+function watchClips(){ if (!preEye) return; preEye.disconnect(); preQ = []; $$('[data-urls],[data-act="tts"],[data-act="tone"]', app).forEach(b => preEye.observe(b)); }
+async function playUrl(url, btn){
+  const me = current; let src = url;
+  if (!/^(blob|data):/.test(url)){
+    const c = CLIPS.get(url); src = c && c.src;
+    if (!src){
+      try { audioEl.onended = audioEl.onerror = null; audioEl.src = SILENCE; const p = audioEl.play(); if (p && p.catch) p.catch(() => {}); } catch(e) {}
+      if (btn) btn.classList.add('loading');
+      const slow = setTimeout(() => { if (current === me) toast('Slow connection. Your recording is still loading\u2026', 5000); }, 2500);
+      try { src = await loadClip(url); } catch(e) { if (current === me) toast('This recording did not load. Check your internet, then tap again.', 6000); }
+      clearTimeout(slow); if (btn) btn.classList.remove('loading');
+      if (!src || current !== me) return;
+      await waitIfPaused(); if (current !== me) return;
+    }
+  }
   return new Promise(res => {
-    audioEl.src = url; audioEl.onended = res; audioEl.onerror = () => { toast('Could not play this recording.'); res(); };
+    audioEl.dataset.url = url; audioEl.onended = res; audioEl.onerror = () => { toast('Could not play this recording.', 5000); res(); };
+    audioEl.src = src;
     const p = audioEl.play(); if (p && p.catch) p.catch(e => { if (e && e.name === 'NotAllowedError') toast('Your browser blocked the sound. Tap the button again.', 5000); res(); });
   });
 }
@@ -815,10 +864,11 @@ async function runSeq(btn, items){ // items: [{url}|{tts}|{msg}]
   if (btn) btn.classList.add('playing');
   const row = btn && btn.closest('.ab-row, .dtools'); const pz = row && row.querySelector('.ab.pz');
   if (pz) { pz.disabled = false; me.pz = pz; }
+  items.slice(0, 4).forEach(it => { if (it.url && !/^(blob|data):/.test(it.url)) loadClip(it.url).catch(() => {}); });
   for (const it of items){
     if (cancelled) break;
     if (it.msg) { $$('.msg.speaking').forEach(m => m.classList.remove('speaking')); it.msg.classList.add('speaking'); }
-    if (it.url) await playUrl(it.url); else if (it.tts) { for (const u of recUrls(it.tts)) { if (cancelled) break; await playUrl(u); } }
+    if (it.url) await playUrl(it.url, btn); else if (it.tts) { for (const u of recUrls(it.tts)) { if (cancelled) break; await playUrl(u, btn); } }
     if (it.gap && !cancelled) await new Promise(r => setTimeout(r, it.gap));
     if (!cancelled) await waitIfPaused();
   }
@@ -1537,7 +1587,7 @@ function setupFC(){
     list.forEach(d => { if (d.sec !== sec) { if (sec !== null) h += '</div>'; h += '<h3 class="sub">'+esc(d.sec)+'</h3><div class="cards">'; sec = d.sec; } h += card(d); });
     h += '</div>';
   } else h = '<div class="cards">' + list.map(card).join('') + '</div>';
-  $('#fcgrid').innerHTML = h;
+  $('#fcgrid').innerHTML = h; watchClips();
 }
 
 /* ---------- saved work ---------- */
@@ -2036,7 +2086,7 @@ function go(k, push){
   app.innerHTML = k === 'home' ? renderHome() : k === 'p0' ? renderP0() : k === 'fc' ? renderFC() : k === 'arcade' ? renderArcadePage() : k === 'work' ? renderWork() : k === 'cheat' ? renderCheat() : renderPart(k);
   $$('.mgame', app).forEach(setupMatch); $$('.fmatch', app).forEach(setupFaceMatch); $$('.listen', app).forEach(setupListen); if (k === 'fc') setupFC(); $$('.recog', app).forEach(setupRecognise); $$('.arcade', app).forEach(setupArcadeLauncher); $$('.builder', app).forEach(setupBuilder);
   restoreWork(); loadRecs(); labelTables(app);
-  tabs(); updProg();
+  tabs(); updProg(); watchClips();
   if (push !== false) { try { history.replaceState(null, '', '#' + k); } catch(e) { location.hash = k; } }
   window.scrollTo(0, 0);
 }
@@ -2112,7 +2162,7 @@ document.addEventListener('click', e => {
     const n = +b.dataset.n, svg = document.getElementById(b.dataset.svg);
     svg.classList.add('focus'); $$('.ln', svg).forEach(l => l.classList.toggle('hot', +l.dataset.n === n));
     $$('.trow', b.parentNode).forEach(r => r.classList.toggle('hot', r === b));
-    runSeq(null, [{tts:TONES[n-1].say}]);
+    runSeq(b, [{tts:TONES[n-1].say}]);
   }
 });
 function patText(p){
